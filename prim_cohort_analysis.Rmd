@@ -1,0 +1,434 @@
+---
+title: "Primary_cohort_analysis"
+author: "Kyle Drover"
+date: "2024-12-20"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+.libPaths("/g/data/nm24/Overt_pheno_rlibs")
+library(dplyr)
+library(readr)
+library(tidyverse)
+library(janitor)
+#library(ggpmisc)
+library(abind)
+library(ggplot2)
+library(mixlm)
+library(egg)
+library(stringr)
+library(factoextra)
+library(NbClust)
+library(cluster)
+library(graphics)
+library(tidytable)
+library(ggforce)
+library(cowplot)
+library(grid)
+library(gridExtra)
+library(stringr)
+library(stringi)
+library(tibble)
+### set up some cool functions
+variable_names <- list(
+  "WT" = expression(bolditalic("Zic2")^bolditalic("+/+")),
+  "HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+"))
+)
+
+variable_labeller <- function(variable,value){return(variable_names[value])}
+
+back_names <- list(
+  "C3H" = "C3H/HeH",
+  "F1"= "C3H/HeH:C57BL/6N F1",
+  "C57BL6" = "C57BL/6N"
+)
+
+back_labeller <- function(variable,value){return(back_names[value])}
+
+
+
+back_names_v2 <- list(
+  "C3H" = "C3H/HeH",
+  "F1"= "C3H/HeH:C57BL/6N F1",
+  "C57BL6" = "C57BL/6N"
+)
+
+back_labeller_v2 <- function(variable,value){return(back_names_v2[value])}
+
+
+#This is the only way to call to make it work!
+inter_names <- list(
+  "WT.C3H" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH")),
+  "WT.F1" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH:C57BL/6N F1")),
+  "WT.C57BL6" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C57BL/6N")),
+  "HET.C3H" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH")),
+  "HET.F1" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH:C57BL/6N F1")),
+  "HET.C57BL6" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C57BL/6N")) 
+  
+)
+
+inter_names_v2 <- list(
+  "C3H.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH")),
+  "F1.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH:C57BL/6N F1")),
+  "C57BL6.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C57BL/6N")),
+  "C3H.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH")),
+  "F1.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH:C57BL/6N F1")),
+  "C57BL6.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C57BL/6N")) 
+  
+)
+
+
+inter_names_v3 <- list(
+  "C3HHEH.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH")),
+  "F1.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH:C57BL/6N F1")),
+  "C57BL6N.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C57BL/6N")),
+  "C3HHEH.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH")),
+  "F1.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH:C57BL/6N F1")),
+  "C57BL6N.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C57BL/6N")) 
+  
+)
+
+
+inter_labeller <- function(variable,value){return(inter_names[value])}
+
+
+#Functions for stat tests: 
+
+pandt_vals <- function(fit) {
+  # so for some reason these are not two dimensional and only 1d
+  
+  # get estimates
+  est <- fit$coefficients[fit$qr$pivot]
+  
+  # get R: see stats:::summary.lm to see how this is calculated
+  p1 <- 1L:(fit$rank)
+  R <- diag(chol2inv(fit$qr$qr[p1, p1, drop = FALSE]))
+  
+  # get residual sum of squares for each
+  resvar <- sum(fit$residuals^2) / fit$df.residual
+  # R is same for each coefficient, resvar is same within each model 
+  se <- sqrt(outer(R, resvar))
+  
+  tvals <- est / se
+  pvals <- pt(abs(est / se), df = fit$df.residual, lower.tail = FALSE) * 2
+  
+  return(list(pvals=pvals, tvals=tvals))
+}
+
+
+adj_p <- function(pvals){
+  p.adjust(pvals, method='BH')
+}
+
+
+
+#converts to mm^3
+scale_to_mm3 <- function(x) {
+  #voxel size is 40um 
+  um3_conv_factor <- 40.0^3  # To convert voxels to um3
+  um3_to_mm3_conv_factor <- 1e9
+  return((x * um3_conv_factor)/um3_to_mm3_conv_factor)
+}
+
+#normaliser
+normalise <- function(x, na.rm = FALSE) (x/full_info$WEV)
+```
+
+## Data read and normalisation
+
+
+```{r}
+# Staging information
+staging_info <- read_csv("240708_full_staging_with_dataset.csv")
+
+# Organ volumes
+organ_info <- read_csv("240708_full_organs.csv") %>% remove_constant()
+
+
+#add in factors remove empty labels
+organ_info <- dplyr::arrange(transform(organ_info, Genotype=factor(organ_info$Genotype,levels=c("WT","HET"))))
+
+organ_info <- dplyr::arrange(transform(organ_info, Background=factor(organ_info$Background,levels=c("C3H","F1", "C57BL6"))))
+
+
+label_info <- read_csv("E14_5_atlas_v24_43_label_info_v5.csv")
+
+
+# rename stuff
+names(staging_info)[names(staging_info) == "vol"] <- "Embryo"
+
+#get the label_info into the right format
+
+label_info <- t(label_info)
+
+#remove annoying first column
+#label_info <- label_info[,-1]
+
+
+# merge dfs
+full_info <- merge(staging_info, organ_info, 
+                   by = c("Embryo","Genotype", "Background"),
+                   all.x = TRUE, all.y = TRUE) %>% remove_constant()
+
+# check if needed in future
+
+#full_info <- head(full_info, -1)
+
+full_info <- full_info %>% 
+  mutate_at(vars(matches("^\\d+$")), scale_to_mm3) %>%
+  mutate_at(vars(contains('WEV')), scale_to_mm3) %>%
+  mutate_at(vars(matches("^\\d+$")), normalise) %>% distinct()
+
+full_info <- full_info[!(duplicated(full_info))]
+  
+
+#re-order
+full_info <- dplyr::arrange(transform(full_info, Background=ordered(Background,levels=c("C3H","F1","C57BL6")))) %>% filter(Background != 'F1', Dataset=='Primary')
+
+
+full_info <-dplyr::arrange(transform(full_info, Genotype=ordered(Genotype,levels=c("WT","HET"))))
+
+#get proper organ_names
+
+name_list <-c("Embryo", "Genotype", "Background", "WEV", "Dataset", label_info[2, ])
+
+
+colnames(full_info) <- name_list
+
+#Do full and pairwise comparisons: 
+
+end_col <- ncol(full_info)
+
+
+full_info
+```
+
+## Stats
+
+```{r  echo=FALSE}
+g_by_e_lm <- function(y, dataset, pair_test=F){
+  if (pair_test){
+    library(mixlm)
+    #Had to transform the data to not get residuals adding to 0? 
+    model <- lm(I(y * 1e8)~Genotype:Background+Genotype+Background+WEV, data=dataset)
+    pair_model <- simple.glht(model,'Background')
+    #print("it's me")
+    pvals <- pair_model$res$'P(>t)'
+    names(pvals) <- rownames(pair_model$res)
+    #gets p and t vals from model
+    #results <- list(pvals=pair_model$res$'P(>t)', tvals=pair_model$res$'t value')
+    detach("package:mixlm", unload=T)
+    library(stats)
+    return(pvals)
+  }
+  else{
+    #dataset$Genotype <- factor(dataset$Genotype, ordered=F)
+    #dataset$Background <- factor
+    #model for stats
+    model <- stats::lm(y~Genotype:Background+Genotype+Background+WEV, data=dataset)
+    #model 
+    
+    results <- pandt_vals(model)
+    pvals <- results$pvals
+    names(pvals) <- names(model$coefficients)
+    return(pvals)
+  }
+}
+
+
+good_g_by_e_pvals <- sapply(full_info[,6:end_col], function(data) {
+  g_by_e_lm(data, full_info, pair_test = F)
+})
+
+
+g_by_e_qvals <- t(apply(good_g_by_e_pvals[c(2,3,5), ], 1, function(x)  p.adjust(x, method='BH')))
+
+
+
+
+geno_fully_pene_feats <- g_by_e_qvals[1, ][is.numeric(g_by_e_qvals[1, ]) & !is.na(g_by_e_qvals[1, ]) & (g_by_e_qvals[1, ] < 0.05)]
+
+
+data.frame(geno_fully_pene_feats)
+
+
+back_fully_pene_feats <- g_by_e_qvals[2, ][is.numeric(g_by_e_qvals[2, ]) & !is.na(g_by_e_qvals[2, ]) & (g_by_e_qvals[2, ] < 0.05)]
+
+
+data.frame(back_fully_pene_feats)
+
+int_fully_pene_feats <- g_by_e_qvals[3, ][is.numeric(g_by_e_qvals[3, ]) & !is.na(g_by_e_qvals[3, ]) & (g_by_e_qvals[3, ] < 0.05)]
+
+
+data.frame(int_fully_pene_feats)
+
+
+```
+
+##Plotting
+
+
+```{r, warning=FALSE}
+
+geno_line_plots <- lapply(seq_along(full_info[,6:end_col]), function(data)
+  ggplot(full_info,aes(x=WEV,y=full_info[,6:end_col][[data]],colour=interaction(Background, Genotype),label=Embryo))+
+    #geom_boxplot()+
+    geom_point()+
+    geom_smooth(method = "lm")+
+    facet_grid(~Background, labeller = back_labeller, scales = "free_x")+
+    scale_color_manual(name="", labels=unlist(inter_names_v2), values=c("#F8766D", "#FFA500","#00BFC4","#C77CFF"))+
+    #scale_color_manual(name="", labels=unlist(inter_names_v2), values=c("#F8766D","#FFA500",
+    #                                                                    "#00BFC4", "#C77CFF",
+    #                                                                    "darkgrey",'black', "blue", "red"))+
+    #geom_text(aes(label=ifelse(Embryo %in% prim_HPE_embryos,as.character(Embryo_ID),'' ), colour="darkgrey"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    #geom_text(aes(label=ifelse(Embryo %in% sec_HPE_embryos,as.character(Embryo_ID),'' ), colour="black"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    #geom_text(aes(label=ifelse(Embryo %in% bad_stat_HPE_embryo,as.character(Embryo_ID),'' ), colour="blue"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    #geom_text(aes(label=ifelse(Embryo %in% face_only_HPE_embryos,as.character(Embryo_ID),'' ), colour="red"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    ylab(expression("Organ Volume Normalised To WEV"))+ 
+    xlab(expression("Whole Embryo Volume (WEV) mm"^"3"))+
+    labs(tag = "")+
+    ggtitle(names(full_info[,6:end_col])[data])+
+    theme(plot.title = element_text(hjust = 0.5, size = 10), 
+          plot.subtitle=element_text(size=10, hjust=0.5),
+          legend.position = "none", 
+          strip.text.x = element_text(hjust = 0.5, size = 10))
+)
+
+names(geno_line_plots) <- lapply(seq_along(full_info[,6:end_col]), function(data) 
+  names(full_info[,6:end_col])[data])
+
+
+
+
+geno_line_plots[names(geno_line_plots) %in% names(geno_fully_pene_feats)]
+
+```
+
+
+
+```{r, warning=FALSE}
+
+back_line_plots <- lapply(seq_along(full_info[,6:end_col]), function(data)
+  ggplot(full_info,aes(x=WEV,y=full_info[,6:end_col][[data]],colour=interaction(Background, Genotype),label=Embryo))+
+    #geom_boxplot()+
+    geom_point()+
+    geom_smooth(method = "lm")+
+    facet_grid(~Genotype, labeller = variable_labeller, scales = "free_x")+
+    scale_color_manual(name="", labels=unlist(inter_names_v2), values=c("#F8766D", "#FFA500","#00BFC4","#C77CFF"))+
+    #scale_color_manual(name="", labels=unlist(inter_names_v2), values=c("#F8766D","#FFA500",
+    #                                                                    "#00BFC4", "#C77CFF",
+    #                                                                    "darkgrey",'black', "blue", "red"))+
+    #geom_text(aes(label=ifelse(Embryo %in% prim_HPE_embryos,as.character(Embryo_ID),'' ), colour="darkgrey"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    #geom_text(aes(label=ifelse(Embryo %in% sec_HPE_embryos,as.character(Embryo_ID),'' ), colour="black"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    #geom_text(aes(label=ifelse(Embryo %in% bad_stat_HPE_embryo,as.character(Embryo_ID),'' ), colour="blue"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    #geom_text(aes(label=ifelse(Embryo %in% face_only_HPE_embryos,as.character(Embryo_ID),'' ), colour="red"),position = position_dodge(width=5),hjust=-0.1, vjust=-0.1)+
+    ylab(expression("Organ Volume Normalised To WEV"))+ 
+    xlab(expression("Whole Embryo Volume (WEV) mm"^"3"))+
+    labs(tag = "")+
+    ggtitle(names(full_info[,6:end_col])[data])+
+    theme(plot.title = element_text(hjust = 0.5, size = 10), 
+          plot.subtitle=element_text(size=10, hjust=0.5),
+          legend.position = "none", 
+          strip.text.x = element_text(hjust = 0.5, size = 10))
+)
+
+names(back_line_plots) <- lapply(seq_along(full_info[,6:end_col]), function(data) 
+  names(full_info[,6:end_col])[data])
+
+# given the number, just plot the first
+back_line_plots[names(back_line_plots) %in% names(back_fully_pene_feats)][1:10]
+
+```
+
+```{r, warning=F}
+
+percent_reduction_mod <- function(wt_dataset, wt_y, mut_metadata, mut_y){
+  wt_dataset$y <- wt_y
+  model <- stats::lm(wt_y~Background+WEV, data=wt_dataset)
+  mut_dataset <- cbind(mut_metadata, mut_y)
+  predictions <- predict(model, mut_dataset)
+  percentages <- (mut_y/predictions) * 100
+  return(percentages)
+}
+
+percent_reduction_mod_SD <- function(wt_dataset, wt_y, mut_metadata, mut_y, threshold_sd = -1.5) {
+  # Fit linear model on WT embryos
+  wt_dataset$y <- wt_y
+  model <- stats::lm(y ~ Background + WEV, data = wt_dataset)
+  
+  # Predict volume for WT and HET embryos
+  wt_predictions <- predict(model, wt_dataset)
+  mut_predictions <- predict(model, mut_metadata)
+  
+  # Compute percentages
+  wt_percentages <- (wt_y / wt_predictions) * 100
+  mut_percentages <- (mut_y / wt_predictions) * 100
+  
+  # Define threshold based on WT mean & SD
+  mean_wt <- mean(wt_percentages, na.rm = TRUE)
+  sd_wt <- sd(wt_percentages, na.rm = TRUE)
+  threshold <- mean_wt + (threshold_sd * sd_wt)  # e.g., -1 SD
+  
+  # Count mutant embryos below threshold
+  num_reduced <- sum(mut_percentages < threshold, na.rm = TRUE)
+  num_mutants <- nrow(mut_percentages)
+  
+  # Compute percentage of affected mutants
+  percent_reduced <- (num_reduced / num_mutants) * 100
+  
+  return(list(percent_reduced = percent_reduced, threshold = threshold,
+              num_reduced = num_reduced, num_mutants = num_mutants))
+}
+
+
+wts <- full_info %>% filter(Genotype=='WT')
+
+hets <- full_info %>% filter(Genotype=='HET') 
+
+hets <- hets[!(duplicated(hets))]
+
+
+
+wt_percentages <- sapply(seq_along(wts[,6:end_col]), function(i) {
+  percent_reduction_mod(wts, unlist(wts[,6:end_col][,..i]), wts[,1:5], wts[,6:end_col][,..i])
+})
+
+wt_percentages <- cbind(wts[,1:5], as.data.frame(wt_percentages))
+
+mut_percentages <- sapply(seq_along(wts[,6:end_col]), function(i) {
+  percent_reduction_mod(wts, unlist(wts[,6:end_col][,..i]), hets[,1:5], hets[,6:end_col][,..i])
+})
+
+mut_percentages <- cbind(hets[,1:5], as.data.frame(mut_percentages))
+
+mut_percentages_SD <- sapply(seq_along(wts[,6:end_col]), function(i) {
+  percent_reduction_mod_SD(wts, unlist(wts[,6:end_col][,..i]), hets[,1:5], hets[,6:end_col][,..i])
+})
+
+percentages <- rbind(wt_percentages, mut_percentages)
+
+raw_perc_plots  <- lapply(seq_along(percentages[,6:end_col]), function(data)
+  ggplot(percentages,aes(y=factor(Genotype, levels=rev(levels(factor(Genotype)))),x=percentages[,6:end_col][[data]], fill=interaction(Background, Genotype),label=Embryo))+
+    geom_violin()+
+    geom_point()+
+    #geom_bar(position ='fill', stat='identity')+
+    #geom_histogram(stat=, binwidth = 30)+
+    #geom_smooth(method = "lm")+ # labeller = back_labeller
+    facet_grid(~Background, labeller = back_labeller)+
+    #geom_text(aes(label=ifelse(data > quantile(data, 0.975),as.character(Embryo),'' )), hjust=0, vjust=0)+
+    #geom_text(aes(label=ifelse(data < quantile(data, 0.025),as.character(Embryo),'' )), hjust=0, vjust=0)+
+    scale_fill_manual(name="", labels=unlist(inter_names_v2), 
+                      values=c("#F8766D","#FFA500",
+                               "#00BFC4", "#C77CFF"))+
+    scale_y_discrete(name="Genotype", labels=unlist(variable_names))+
+    #labs(fill="Percentage of Volume")+
+    #ylab(expression("Organ Volume Normalised To WEV"))+ 
+    xlab(expression("Percentage (%)"))+
+    ggtitle(names(percentages[,6:end_col])[data])+
+    theme(plot.title = element_text(hjust = 0.5, size = 10), plot.subtitle=element_text(size=10, hjust=0.5),
+          strip.text.x = element_text(hjust = 0.5, size = 10), legend.position = "none" ))
+
+raw_perc_plots[1:10]
+
+```
+
