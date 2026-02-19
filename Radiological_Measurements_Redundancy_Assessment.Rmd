@@ -1,0 +1,1786 @@
+---
+title: "Final Analysis of Radiological Measurements"
+output: html_document
+date: "2026-02-18"
+---
+
+# Set up
+
+```{r setup, include=FALSE}
+#.libPaths("/g/data/nm24/Overt_pheno_rlibs")
+knitr::opts_chunk$set(echo = TRUE)
+
+#library(ConsensusClusterPlus)
+library(dplyr)
+library(readr)
+library(tidyverse)
+library(janitor)
+library(viridisLite)
+#library(ggpmisc)
+library(ggplot2)
+library(stringr)
+library(dbscan)
+library(RColorBrewer)
+library(slanter)
+library(broom)
+library(ggforce)
+library(parallel)
+library(pbapply)
+library(data.table)
+library(Rmisc)
+library(pheatmap)
+library(factoextra)
+library(igraph)
+library(Boruta)
+library(randomForest)
+library(caret)
+library(emmeans)
+#library(ResourceSelection)
+library(car)
+library(multcompView)
+library(glmnet)
+#library(MuMIn)
+library(combinat)
+library(performance)
+library(cluster)
+library(circlize)
+library(ComplexHeatmap)
+library(pscl)
+library(reshape2)
+library(catboost)
+library(ggraph)
+library(ggrepel)
+library(widyr)
+library(shapviz)
+
+# gets the position to place the number of positive features (above max point)
+n_fun_pos <- function(x){
+  return(data.frame(y = max(x), label = paste0(length(x))))
+}
+
+# same as above but for negative features
+n_fun_neg <- function(x){
+  return(data.frame(y = min(x), label = paste0(length(x))))
+}
+
+# normalise data but isn't yet used... radiomics_data is already normalised... 
+normalise_2 <- function(x, df, na.rm = FALSE) {
+  res <- x/df$WEV
+  return(res)
+  }
+
+scale_to_mm <- function(x) {
+  um_conv_factor <- 40
+  um_to_mm_conv_factor <- 1e3
+  return((x*um_conv_factor)/um_to_mm_conv_factor)
+}
+
+
+scale_to_mm3 <- function(x) {
+  #voxel size is 40um 
+  um3_conv_factor <- 40.0^3  # To convert voxels to um3
+  um3_to_mm3_conv_factor <- 1e9
+  return((x * um3_conv_factor)/um3_to_mm3_conv_factor)
+}
+
+
+# prepares the data by arranging the variables and getting the genotype, background and WEV columns 
+prep_data <- function(rad_str, staging_str){
+  
+  rad_info <- read_csv(rad_str)
+
+  staging_info <- read_csv(staging_str)
+  
+  rad_info <- merge(rad_info, staging_info[c(1,2,3,4)], by.x = 'vol', by.y = 'vol', all.x = F, all.y=F) %>% dplyr::select(-c(staging,line))
+  
+  rad_info <- rad_info %>% remove_constant() %>% mutate_at(vars(contains('WEV')|contains('Volume')), scale_to_mm3) 
+  
+  rad_info <- rad_info %>% remove_constant() %>% mutate_at(vars(contains('Length')), scale_to_mm3) 
+  
+  rad_info <- rad_info %>% dplyr::mutate(dplyr::across(where(is.numeric) & !matches('org') & !matches('WEV'), ~ normalise_2(.x, df = rad_info)))
+  
+  #rad_info$Genotype <- factor(rad_info$Genotype, levels = c("WT", "HET"))
+  
+  #rad_info$Background <- factor(rad_info$Background, levels = c("C3H", "C57BL6"))
+
+  rad_info <- dplyr::arrange(transform(rad_info, Background=ordered(Background,levels=c("C3H","C57BL6"))))
+  
+  rad_info <- dplyr::arrange(transform(rad_info, Genotype=ordered(Genotype,levels=c("WT","HET"))))
+  return(rad_info)
+}
+
+# fixes the column labels and replaces the number with the organ name. 
+fix_column_labels <- function(rad_data){
+  
+  rad_info_colnames <- colnames(rad_data)
+  
+  mapping <- data.frame(label = label_info$label, label_name = label_info$label_name)
+  
+  numbers <- as.numeric(gsub(".*__([0-9]+)$", "\\1", rad_info_colnames))
+  
+  
+  match_indices <- match(numbers, as.integer(mapping$label))
+  for (i in 1:length(rad_info_colnames)) {
+    if (!is.na(match_indices[i])) {
+      rad_info_colnames[i] <- gsub("__[0-9]+$", paste0(" ", mapping$label_name[match_indices[i]]), rad_info_colnames[i])}
+    }
+  
+  rad_info_colnames <- str_replace(rad_info_colnames, " ", "_")
+  
+  colnames(rad_data) <- rad_info_colnames
+  
+  return(rad_data)
+  
+}
+
+# fits a two-way linear model and returns the tvals and pvals from the model
+g_by_e_lm <- function(y, dataset, pair_test=F){
+  if (pair_test){
+    library(mixlm)
+    #Had to transform the data to not get residuals adding to 0? 
+    model <- lm(I(y * 1e8)~Genotype:Background+Genotype+Background+WEV, data=dataset)
+    pair_model <- simple.glht(model,'Background')
+    #print("it's me")
+    pvals <- pair_model$res$'P(>t)'
+    names(pvals) <- rownames(pair_model$res)
+    #gets p and t vals from model
+    #results <- list(pvals=pair_model$res$'P(>t)', tvals=pair_model$res$'t value')
+    detach("package:mixlm", unload=T)
+    library(stats)
+    return(pvals)
+  }
+  else{
+    #dataset$Genotype <- factor(dataset$Genotype, ordered=F)
+    #dataset$Background <- factor
+    #model for stats
+    model <- stats::lm(y~Genotype:Background+Genotype*Background+WEV, data=dataset)
+    #model 
+    
+    results <- pandt_vals(model)
+    pvals <- results$pvals
+    tvals <- results$tvals
+    names(pvals) <- names(model$coefficients)
+    names(tvals) <- names(model$coefficients)
+    list(pvals=pvals, tvals=tvals)
+  }
+}
+
+# function to return p and tvals from the model
+pandt_vals <- function(fit) {
+  # so for some reason these are not two dimensional and only 1d
+  
+  # get estimates
+  est <- fit$coefficients[fit$qr$pivot]
+  
+  # get R: see stats:::summary.lm to see how this is calculated
+  p1 <- 1L:(fit$rank)
+  R <- diag(chol2inv(fit$qr$qr[p1, p1, drop = FALSE]))
+  
+  # get residual sum of squares for each
+  resvar <- sum(fit$residuals^2) / fit$df.residual
+  # R is same for each coefficient, resvar is same within each model 
+  se <- sqrt(outer(R, resvar))
+  
+  tvals <- est / se
+  pvals <- pt(abs(est / se), df = fit$df.residual, lower.tail = FALSE) * 2
+  
+  return(list(pvals=pvals, tvals=tvals))
+}
+
+# relabel tvals and pvals 
+relabel_df <- function(df, pvals){
+  # Assign row names (coefficient names) from the first element of the list
+  rownames(df) <- names(pvals[[1]]$pvals)
+  # Assign column names using the names of the list elements (sample names)
+  colnames(df) <- names(pvals)
+  return(df)
+}
+
+# used to merge multiple word organ labels (within a the column) into a single vector
+merge_after_third <- function(vec) {
+  vec[4] <- paste(vec[4:length(vec)], collapse = " ")
+  vec <- vec[1:4]
+  return(vec)
+}
+# converts the list of radiological measurements and counts by different subcategories. 
+
+create_cluster_df <- function(dataset){
+  
+  if (length(names(dataset) > 0)) {
+    split_names <- strsplit(names(dataset), "_")
+  # removes the wavelet name from the split names - so the names are just LLH, HLH etc. 
+  split_names <- lapply(split_names, function(x) {
+    if ("wavelet" %in% x) {x <- x[c(-1)]}
+    return(x)})
+  
+  split_names <- lapply(split_names, merge_after_third)
+  
+  cluster_df <- data.frame(matrix(unlist(split_names), nrow=length(split_names), byrow=TRUE))
+  
+  colnames(cluster_df) <- c("Filter", "Type", "Stat", "Org")}
+  
+  else {
+    cluster_df <- data.frame(matrix(ncol = 4, nrow = 0))
+    colnames(cluster_df) <- c("Filter", "Type", "Stat", "Org")
+  }
+  
+  return(cluster_df)
+}
+
+combine_rows_to_vector <- function(df) {
+  # Apply the function to each row, pasting the values together
+  combined_column <- apply(df, 1, function(row) str_replace_all(paste(row, collapse = "_")," ", "_"))
+  return(combined_column)
+}
+
+pairwise_fisher <- function(table) {
+  # Get unique Org levels
+  org_levels <- unique(table$Org)
+  
+  # Create an empty matrix to store p-values
+  p_matrix <- matrix(NA, nrow = length(org_levels), ncol = length(org_levels),
+                     dimnames = list(org_levels, org_levels))
+  
+  # Loop over all pairs of Org levels
+  for (i in 1:(length(org_levels)-1)) {
+    for (j in (i+1):length(org_levels)) {
+      # Subset the table to include only rows for the current pair of Orgs
+      pair_table <- table %>% filter(Org %in% c(org_levels[i], org_levels[j]))
+      
+      # Aggregate data for contingency table
+      table_summary <- aggregate(cbind(Freq, Non_Counts) ~ Org, data = pair_table, FUN = sum)
+      
+      # Create the contingency table
+      contingency_table <- as.matrix(table_summary[, c("Freq", "Non_Counts")])
+      
+      # Perform Fisher's exact test
+      fisher_test <- fisher.test(contingency_table)
+      
+      # Store the p-value in the matrix
+      p_matrix[i, j] <- fisher_test$p.value
+      p_matrix[j, i] <- fisher_test$p.value  # Fill the symmetric value
+    }
+  }
+  
+  return(p_matrix)
+}
+
+# USE THIS FUNCTION AND DON'T MESS WITH IT
+expand_counts_table <- function(counts_table) {
+  # Create an empty dataframe to store expanded rows
+  expanded_table <- data.frame()
+  
+  # Loop over each row in the counts_table
+  for (i in 1:nrow(counts_table)) {
+    row <- counts_table[i, ]
+    
+    # Create rows where Significant = 1 (for Freq count)
+    if (row$Freq > 0) {
+      sig_rows <- data.frame(
+        Filter = rep(row$Filter, row$Freq),
+        Type = rep(row$Type, row$Freq),
+        Org = rep(row$Org, row$Freq),
+        Significant = rep(1, row$Freq)
+      )
+      expanded_table <- rbind(expanded_table, sig_rows)
+    }
+    
+    # Create rows where Significant = 0 (for Non_Counts count)
+    non_sig_count <- row$Total - row$Freq
+    if (non_sig_count > 0) {
+      non_sig_rows <- data.frame(
+        Filter = rep(row$Filter, non_sig_count),
+        Type = rep(row$Type, non_sig_count),
+        Org = rep(row$Org, non_sig_count),
+        Significant = rep(0, non_sig_count)
+      )
+      expanded_table <- rbind(expanded_table, non_sig_rows)
+    }
+  }
+  
+  return(expanded_table)
+}
+
+variable_names <- list(
+  "WT" = expression(bolditalic("Zic2")^bolditalic("+/+")),
+  "HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+"))
+)
+
+variable_labeller <- function(variable,value){return(variable_names[value])}
+
+back_names <- list(
+  "C3H" = "C3H/HeH",
+  "C57BL6" = "C57BL/6N"
+)
+
+back_labeller <- function(variable,value){return(back_names[value])}
+
+back_names_v2 <- list(
+  "C3H" = "C3H/HeH",
+  "F1"= "C3H/HeH:C57BL6/N F1",
+  "C57BL6" = "C57BL/6N"
+)
+
+back_labeller_v2 <- function(variable,value){return(back_names_v2[value])}
+
+
+#This is the only way to call to make it work!
+inter_names <- list(
+  "WT.C3H" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH")),
+  "WT.C57BL6" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C57BL6/N")),
+  "HET.C3H" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH")),
+  "HET.C57BL6" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C57BL6/N")) 
+  
+)
+
+inter_names_v2 <- list(
+  "C3H.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH")),
+  "C57BL6.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C57BL/6N")),
+  "C3H.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH")),
+  "C57BL6.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C57BL//6N")) 
+  
+)
+
+
+inter_names_v3 <- list(
+  "C3HHEH.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C3H/HeH")),
+  "C57BL6N.WT" = expression(bolditalic("Zic2")^bolditalic("+/+")~bold("C57BL/6N")),
+  "C3HHEH.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C3H/HeH")),
+  "C57BL6N.HET" = expression(bolditalic("Zic2")^bolditalic("Ku/+")~bold("C57BL/6N")) 
+  
+)
+
+inter_labeller <- function(variable,value){return(inter_names[value])}
+
+# Returns SHAPs values from a Catboost model. 
+shapviz.catboost.Model <- function(object, X_pred, X = X_pred, collapse = NULL, ...) {
+  if (!inherits(X_pred, "catboost.Pool")) {
+    X_pred <- catboost.load_pool(X_pred)
+  }
+  S <- catboost.get_feature_importance(object, X_pred, type = "ShapValues", ...)
+  pp <- ncol(X_pred) + 1
+  baseline <- S[1, pp]
+  S <- S[, -pp, drop = FALSE]
+  colnames(S) <- colnames(X_pred)
+  shapviz(S, X = X, baseline = baseline, collapse = collapse)
+}
+
+label_wrap_custom <- function(variable) {
+  sapply(variable, function(x) {
+    if (nchar(x) > 12) {
+      paste(strwrap(x, width = 12), collapse = "\n")
+    } else {
+      x
+    }
+  })
+}
+
+g_lm <- function(y, dataset, pair_test=F){
+  if (pair_test){
+    library(mixlm)
+    #Had to transform the data to not get residuals adding to 0? 
+    model <- lm(I(y * 1e8)~Genotype+WEV, data=dataset)
+    pair_model <- simple.glht(model,'Background')
+    #print("it's me")
+    pvals <- pair_model$res$'P(>t)'
+    names(pvals) <- rownames(pair_model$res)
+    #gets p and t vals from model
+    #results <- list(pvals=pair_model$res$'P(>t)', tvals=pair_model$res$'t value')
+    detach("package:mixlm", unload=T)
+    library(stats)
+    return(pvals)
+  }
+  else{
+    #dataset$Genotype <- factor(dataset$Genotype, ordered=F)
+    #dataset$Background <- factor
+    #model for stats
+    model <- stats::lm(y~Genotype+WEV, data=dataset)
+    #model 
+    
+    results <- pandt_vals(model)
+    pvals <- results$pvals
+    tvals <- results$tvals
+    names(pvals) <- names(model$coefficients)
+    names(tvals) <- names(model$coefficients)
+    list(pvals=pvals, tvals=tvals)
+  }
+}
+
+```
+
+# Data Prep
+```{r cars}
+
+# load label information
+label_info <- read_csv("E14_5_atlas_v24_43_label_info_v5.csv")
+
+# load data for primary and secondary (v2) dataset
+rad_info <- prep_data("training_data.csv", "240708_full_staging.csv")
+
+rad_info <- rad_info[,-2]
+
+#I need the C3Hs from the primary dataset. 
+C3Hs <- rad_info %>% filter(Background=="C3H")
+
+# cohort 3 for secondary data validation
+rad_info_v2 <- prep_data("test_data.csv", "240708_full_staging.csv")
+
+rad_info_v2 <- rad_info_v2[,-2]
+
+# Identify the common columns between the two datasets
+common_cols <- intersect(names(rad_info_v2), names(C3Hs))
+
+
+# Select only the common columns from both datasets and bind rows
+rad_info_v2 <- bind_rows(
+  dplyr::select(rad_info_v2, common_cols),
+  dplyr::select(C3Hs, common_cols)
+) %>%  dplyr::filter(!(vol %in% c('231007_C3H_Ku146_e3_wt', '231106_B6_Ku_88_e1_het'))) #misgenotyped embryos
+
+
+rad_info <- fix_column_labels(rad_info)
+
+rad_info_v2 <- fix_column_labels(rad_info_v2)
+
+```
+
+## Performing the multivariate linear regression
+```{r}
+# NOTE, this data is reproducible but each g_by_pval dataset takes a lot of memory!!!!!! - its much better to read the files instead
+# get largest col 
+end_col <- ncol(rad_info)-5
+
+# Determine the number of cores to use
+num_cores <- detectCores()/2 - 1  # Use one less than the total number of cores
+
+# Run the function in parallel using mclapply - each line = one measurement
+g_by_e_pvals <- pblapply(rad_info[, 2:end_col], function(data) {
+  g_by_e_lm(data, rad_info, pair_test = F)
+}, cl = num_cores)
+
+# Extracts the p and t-values and converts it to a df
+g_by_e_pvals_df <- do.call(cbind, lapply(g_by_e_pvals, function(mat) {
+  if (!is.null(mat) && is.list(mat) && "pvals" %in% names(mat)) {
+    return(mat$pvals)
+  } else {
+    return(NULL) # Filter out invalid entries
+  }
+}))
+
+g_by_e_tvals_df <- do.call(cbind, lapply(g_by_e_pvals, function(mat) {
+  if (!is.null(mat) && is.list(mat) && "pvals" %in% names(mat)) {
+    return(mat$tvals)
+  } else {
+    return(NULL) # Filter out invalid entries
+  }
+}))
+
+#Fixes the dataframe
+g_by_e_pvals_df  <- relabel_df(g_by_e_pvals_df, g_by_e_pvals)
+
+g_by_e_tvals_df  <- relabel_df(g_by_e_tvals_df, g_by_e_pvals)
+
+# Write to file
+fwrite(g_by_e_pvals_df, "g_by_e_pvals_df.csv", row.names=T, col.names=T)
+fwrite(g_by_e_tvals_df, "g_by_e_tvals_df.csv", row.names=T, col.names=T)
+
+
+# The row order is 1) intercept, 2) genotype, 3) background, 4) WEV and 5) interaction
+g_by_e_qvals <- t(apply(g_by_e_pvals_df, 1, function(x)  p.adjust(x, method='BH'))) # FDR-correction
+
+geno_fully_pene_feats <- g_by_e_qvals[2, ][is.numeric(g_by_e_qvals[2, ]) & !is.na(g_by_e_qvals[2, ]) & (g_by_e_qvals[2, ] < 0.05)]
+
+back_fully_pene_feats <- g_by_e_qvals[3, ][is.numeric(g_by_e_qvals[3, ]) & !is.na(g_by_e_qvals[3, ]) & (g_by_e_qvals[3, ] < 0.05)]
+
+int_fully_pene_feats <- g_by_e_qvals[5, ][is.numeric(g_by_e_qvals[5, ]) & !is.na(g_by_e_qvals[5, ]) & (g_by_e_qvals[5, ] < 0.05)]
+
+```
+
+```{r, fig.width==11, fig.height=6}
+#Same as above but for secondary dataset
+
+# get largest col 
+end_col <- ncol(rad_info_v2)-5
+
+# Determine the number of cores to use
+num_cores <- detectCores()/2 - 1  # Use one less than the total number of cores
+
+# Run the function in parallel using mclapply
+g_by_e_pvals_v2 <- pblapply(rad_info_v2[, 2:end_col], function(data) {
+  g_by_e_lm(data, rad_info_v2, pair_test = F)
+}, cl = num_cores)
+
+g_by_e_pvals_v2_filtered <- Filter(function(mat) {
+  is.list(mat) && !is.null(mat$pvals)
+}, g_by_e_pvals_v2)
+
+g_by_e_pvals_df_v2 <- do.call(cbind, lapply(g_by_e_pvals_v2, function(mat) {
+  mat$pvals
+}))
+
+g_by_e_tvals_df_v2 <- do.call(cbind, lapply(g_by_e_pvals_v2, function(mat) {
+  mat$tvals
+}))
+
+g_by_e_pvals_df_v2  <- relabel_df(g_by_e_pvals_df_v2, g_by_e_pvals_v2)
+
+g_by_e_tvals_df_v2  <- relabel_df(g_by_e_tvals_df_v2, g_by_e_pvals_v2)
+
+
+fwrite(g_by_e_pvals_df_v2, "g_by_e_pvals_df_v2.csv", row.names=T, col.names=T)
+
+fwrite(g_by_e_tvals_df_v2, "g_by_e_tvals_df_v2.csv", row.names=T, col.names=T)
+
+g_by_e_qvals_v2 <- t(apply(g_by_e_pvals_df_v2, 1, function(x)  p.adjust(x, method='BH')))
+
+geno_fully_pene_feats_v2 <- g_by_e_qvals_v2[2, ][g_by_e_qvals_v2[2, ] < 0.05]
+
+back_fully_pene_feats_v2 <- g_by_e_qvals_v2[3, ][g_by_e_qvals_v2[3, ] < 0.05]
+
+int_fully_pene_feats_v2 <- g_by_e_qvals_v2[5, ][g_by_e_qvals_v2[5, ] < 0.05]
+
+```
+
+## Example plots:
+```{r, fig.width=11, fig.height=5.25}
+
+# plot full penetrance stuff:
+
+plot_fully_pene_feats <- function(tvals, signif_feats){
+  
+  signif_tvals <-tvals[names(tvals) %in% names(signif_feats)]
+  
+  cluster_df <- create_cluster_df(signif_tvals)
+  
+  non_sign_feats$Tvals <- tvals
+  
+  cluster_df$Tvals <- signif_tvals
+  
+  
+  pos_or_neg <- ifelse(signif_tvals < 0, "Negative", "Positive")
+  
+  cluster_df$Correlation <- pos_or_neg
+  
+  split_by_corr <- split(cluster_df, cluster_df$Correlation)
+  
+   # Check if split_by_corr$Positive is empty
+  is_positive_empty <- is.null(split_by_corr$Positive) || nrow(split_by_corr$Positive) == 0
+  
+  # Check if split_by_corr$Negative is NULL or empty
+  is_negative_empty <- is.null(split_by_corr$Negative) || nrow(split_by_corr$Negative) == 0
+  
+  
+  if (nrow(cluster_df)>0){
+    black_dots <- anti_join(non_sign_feats, cluster_df)
+    plot <- ggplot(mapping=aes(x = Type, y = Tvals, col=Correlation)) +
+      #geom_point(data=all_df, width = 0.5, position = position_dodge(width = 0.75), alpha=0.5)+
+      #geom_point(data = split_by_corr$Positive, width = 0.5, position = position_dodge(width = 0.75)) +
+      labs(x = "Feature Type", 
+           y = expression("t-statistic"), color = "Association of Feature") +
+      theme_minimal()+
+      geom_point(data = black_dots, width = 0.5, position = position_dodge(width = 0.75), col="black")+
+      theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "none")
+     if (!is_negative_empty){
+      plot <- plot + 
+      geom_point(data = split_by_corr$Negative, width = 0.5, position = position_dodge(width = 0.75))+ 
+      stat_summary(data = split_by_corr$Negative, fun.data = n_fun_neg, geom = "text", col="blue", vjust = 2)
+    }
+    if (!is_positive_empty){ 
+      plot <- plot+
+      geom_point(data = split_by_corr$Positive, width = 0.5, position = position_dodge(width = 0.75))+
+      stat_summary(data = split_by_corr$Positive, fun.data = n_fun_pos, geom = "text", col="red", vjust = -1)
+    }
+    
+    
+    plot <- plot +
+      facet_wrap(~Org, scales = "fixed", ncol = 5)+
+      theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "bottom") +
+      #scale_y_continuous(breaks = c(0, 1, 2, 3, 4, 5, 6, 7, 8)) +
+      #facet_zoom(ylim = c(0, 2), zoom.data = ifelse((VolMean <= 2), NA, FALSE)) +
+      #scale_color_manual(values = c("blue", "red"))+
+      scale_color_manual(values = c("Negative"="blue", "Positive"="red"))
+    
+    if (!is_positive_empty & !is_negative_empty){
+      plot <- plot + scale_y_continuous(limits=c(min(split_by_corr$Negative$Tvals)-3,max(split_by_corr$Positive$Tvals)+3))+
+        theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "none")
+    } else if (!is_negative_empty){ 
+      plot <- plot + scale_y_continuous(limits=c(-8,8))+
+        theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "none")
+      }
+    
+  } else {
+      print("wrong IF")
+      n_fun_zero_pos <- function(x){return(data.frame(y = max(x), label = 0))}
+      n_fun_zero_neg <- function(x){return(data.frame(y = min(x), label = 0))}
+      plot <- ggplot(data=non_sign_feats, mapping=aes(x = Type, y = Tvals)) +
+      #geom_point(data=all_df, width = 0.5, position = position_dodge(width = 0.75), alpha=0.5)+
+      #geom_point(data = split_by_corr$Positive, width = 0.5, position = position_dodge(width = 0.75)) +
+      labs(x = "Feature Type", 
+           y = expression("t-statistic")) +
+      theme_minimal()+
+      geom_point(data = non_sign_feats, width = 0.5, position = position_dodge(width = 0.75), col="black") +
+      #stat_summary(data = non_sign_feats, fun.data = n_fun_zero_pos, geom = "text", col="black", vjust = 2)+
+      #stat_summary(data = split_by_corr$Positive, fun.data = n_fun_zero_neg, geom = "text", col="black", vjust = -1)+
+      facet_wrap(~Org, scales = "fixed", ncol = 5)+
+      theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "none") +
+      scale_y_continuous(limits=c(min(non_sign_feats$Tvals)-3,max(non_sign_feats$Tvals)+3))
+      }
+  
+  #geom_segment(aes(x = "Org1_TypeB", xend = "Org2_TypeA", y = -Inf, yend = Inf), linetype = "dashed") 
+  #scale_color_manual(values = type_colors)
+  #facet_zoom(ylim = c(0, 2), zoom.data = ifelse((VolMean <= 2)&(Org == 'forebrain anteroventral region'), NA, FALSE))+
+  
+   
+  #geom_point(data = split_by_corr$Negative, width = 0.5, position = position_dodge(width = 0.75))+
+   
+  
+  print(plot)
+}
+
+non_sign_feats <- create_cluster_df(g_by_e_tvals_df[1,])
+
+plot_fully_pene_feats(g_by_e_tvals_df[2,], geno_fully_pene_feats)
+  
+plot_fully_pene_feats(g_by_e_tvals_df[3,], back_fully_pene_feats)
+
+plot_fully_pene_feats(g_by_e_tvals_df[5,], int_fully_pene_feats)
+
+```
+
+
+# Uses the heatmap from the permutation-based statistics to filter and prep between HPE and non-HPE embryos. 
+```{r pressure, echo=FALSE}
+# Identifies significant feats (i.e., feats with a mean-vol != 1 are significant, 
+# feats ==1 were non significant in perm but were labelled as 1 as NA stuffed clustermapping)
+signif_feat_finder <- function(heatmap_str, rad_info,HPE_bros, out_dir, staging_str){
+  #reads heatmap and fixes first column name
+  significant_feats <- read_csv(heatmap_str)
+  colnames(significant_feats)[1] <- "vol"
+  
+  #replaces spaces with _ to match rad_info
+  colnames(significant_feats) <- str_replace_all(colnames(significant_feats), " ", "_") 
+  
+  colnames(significant_feats) <- gsub("[0-9.]", "", colnames(significant_feats)) 
+  
+  # removes i) duplicated columns and ii) feats significant in any C3Hs and all wts. Can't do a perfect 1 threshold as 1 in 20 odd embryos can be significant in
+  # wild-types (p<0.05) = 5% chance of false negatives
+  
+  significant_feats <- significant_feats %>% dplyr::select(unique(names(.)))
+  
+  # keep a copy before filtering
+  all_feats <- significant_feats
+  
+  background <- significant_feats %>% filter(str_detect(vol, "wt")) %>% select_if(is.numeric)
+  C3Hs <- significant_feats %>% filter(str_detect(vol, "C3H")) %>% select_if(is.numeric)
+  
+  # Removes cols that are significant for genotype and background effects
+  cols_outside_range <- names(which(colMeans(background) < 0.95 | colMeans(background) > 1.05))
+  
+  cols_outside_range2 <- names(which(colMeans(C3Hs) < 0.95 |colMeans(C3Hs) > 1.05))
+  
+  HPE_feats <- significant_feats %>%
+    filter(vol %in% HPE_bros) %>% select_if(is.numeric)
+  
+  bad_HPE_feats <- names(which(apply(HPE_feats, 2, function(x) any(x == 1))))
+  
+  good_HPE_feats <- names(which(apply(HPE_feats, 2, function(x) all(x != 1))))
+  
+
+  significant_feats <- significant_feats[,!(colnames(significant_feats) %in% c(cols_outside_range, cols_outside_range2, bad_HPE_feats))]
+  
+  
+  significant_feats <- significant_feats[,(colnames(significant_feats) %in% c("vol", good_HPE_feats))]
+  
+  #write.csv(significant_feats, out_dir)
+  
+  filtered_dataset <- rad_info[, colnames(rad_info) %in% colnames(significant_feats)]
+
+  filtered_dataset$vol <- rad_info$vol
+  
+  staging_info <- read_csv(staging_str)
+  
+
+  filtered_dataset <- merge(filtered_dataset, staging_info, by='vol')
+  
+  return(list(significant_feats = significant_feats, all_feats = all_feats, filtered_dataset = filtered_dataset))
+    
+}
+
+sev_HPE_bros <- c("210913_b6ku_22300_e6_het",
+"210913_b6ku_22300_e8_het",
+"220422_BL6_Ku_50_e5_het")
+
+HPE_bros <- c("210913_b6ku_22300_e6_het",
+"210913_b6ku_22300_e8_het",
+"210926_b6ku_22296_e7_het",
+"210926_b6ku_22299_e1_het",
+"220422_BL6_Ku_50_e5_het")
+
+HPE_cohort_3_bros <- c('231218_B6_Ku_92_e3_het', '240321_BL6_153_e4_het', '240427_BL6_174_e2_het',
+               '240404_BL6_Ku_190_e2_het', '240530_BL6_Ku_145_e1_het','240530_BL6_Ku_35_e2_het',
+                 '231106_B6_Ku_88_e3_het', '240308_BL6_164_e5_het', '240530_BL6_Ku_69_e8_het',
+                 '231120_B6_Ku_204_e4_het', '231218_B6_Ku_100_e1_wt', '240407_BL6_Ku_188_e5_het')
+
+HPE_cohort_3_sev <- c('231218_B6_Ku_92_e3_het', '240321_BL6_153_e4_het', '240427_BL6_174_e2_het',
+                      '240530_BL6_Ku_145_e1_het','240530_BL6_Ku_35_e2_het')
+
+HPE_cohort_3_mild <- c('231218_B6_Ku_100_e1_wt','240308_BL6_164_e5_het', '231106_B6_Ku_88_e3_het', 
+                       '240407_BL6_Ku_188_e5_het', '231120_B6_Ku_204_e4_het', '240530_BL6_Ku_69_e8_het')
+
+HPE_cohort_3_phil <- c('231218_B6_Ku_100_e1_wt','240308_BL6_164_e5_het', '231106_B6_Ku_88_e3_het')
+
+HPE_cohort_3_ant <- c('240530_BL6_Ku_69_e8_het','231120_B6_Ku_204_e4_het', '240407_BL6_Ku_188_e5_het',
+                      '231218_B6_Ku_92_e3_het', '240321_BL6_153_e4_het', '240427_BL6_174_e2_het',
+                      '240530_BL6_Ku_145_e1_het','240530_BL6_Ku_35_e2_het')
+
+result <- signif_feat_finder("full_datasets_heatmap.csv", rad_info, HPE_bros, "significant_feats_exact.csv", "220914_full_staging.csv")
+
+significant_feats <- result$significant_feats
+all_feats <- result$all_feats
+filt_dataset <- result$filtered_dataset
+
+result_sev <- signif_feat_finder("full_datasets_heatmap.csv", rad_info, sev_HPE_bros, "significant_feats_exact_sev.csv", "220914_full_staging.csv")
+
+all_feats_sev <- result_sev$all_feats
+filt_dataset_sev <- result_sev$filtered_dataset
+significant_feats_sev <- result_sev$significant_feats
+
+result_cohort3 <- signif_feat_finder("full_datasets_heatmap_cohort_3.csv", rad_info_v2, HPE_cohort_3_mild, "significant_feats_exact_cohort_3.csv","240708_full_staging.csv")
+
+significant_feats_c3 <- result_cohort3$significant_feats
+all_feats_c3 <- result_cohort3$all_feats
+filt_dataset_c3 <- result_cohort3$filtered_dataset
+
+result_cohort3_sev <- signif_feat_finder("full_datasets_heatmap_cohort_3.csv", rad_info_v2, HPE_cohort_3_sev, "significant_feats_exact_cohort_3.csv","240708_full_staging.csv")
+
+significant_feats_c3_sev <- result_cohort3_sev$significant_feats
+all_feats_c3_sev <- result_cohort3_sev$all_feats
+filt_dataset_c3_sev <- result_cohort3_sev$filtered_dataset
+
+result_phil <- signif_feat_finder("full_datasets_heatmap_cohort_3.csv",  rad_info_v2, HPE_cohort_3_phil, "significant_feats_exact_cohort_3_phil.csv", "240708_full_staging.csv")
+
+significant_feats_c3_phil <- result_phil$significant_feats %>%  filter(if_any(where(is.numeric), ~ . != 1))
+all_feats_c3_phil <- result_phil$all_feats
+filt_dataset_c3_phil <- result_phil$filtered_dataset
+
+result_ant <- signif_feat_finder("full_datasets_heatmap_cohort_3.csv",  rad_info_v2, HPE_cohort_3_ant, "significant_feats_exact_cohort_3.csv", "240708_full_staging.csv")
+
+significant_feats_c3_ant <- result_ant$significant_feats %>%  filter(if_any(where(is.numeric), ~ . != 1))
+all_feats_c3_ant <- result_ant$all_feats
+filt_dataset_c3_ant <- result_ant$filtered_dataset
+```
+
+## plots and summarise significant features in HPE embryos
+
+```{r fig.width=4.5, fig.height=4}
+
+quantify_rad_feats <- function(dataset, HPE_bros, signif_feats){
+  
+  #signif_feats <- signif_feats[(colnames(signif_feats) %in% c("vol",near_close))]
+  
+  significant_feats_means <- signif_feats %>% filter(vol %in% HPE_bros) %>% select_if(is.numeric) %>% colMeans()
+  
+  signif_feats <- signif_feats %>% dplyr::select(-vol)
+  
+  cluster_df <- create_cluster_df(signif_feats)
+  
+  #cluster_df$Type<-factor(cluster_df$Type, levels = c("firstorder","glcm","gldm","glrlm","glszm","ngtdm", "shape"))
+  
+  cluster_df$VolMean <- significant_feats_means
+  
+  pos_or_neg <- ifelse(significant_feats_means < 1, "Negative", "Positive")
+  
+  cluster_df$Correlation <- pos_or_neg
+  
+  split_by_corr <- split(cluster_df, cluster_df$Correlation)
+  
+  my_palette <- hcl.colors(7, palette = "Dark3")
+  
+  
+  type_colors <- setNames(my_palette, c("firstorder","glcm","gldm","glrlm","glszm","ngtdm", "shape"))
+  
+  # Check if split_by_corr$Positive is empty
+  is_positive_empty <- is.null(split_by_corr$Positive) || nrow(split_by_corr$Positive) == 0
+  
+  print(is_positive_empty)
+  # Check if split_by_corr$Negative is NULL or empty
+  is_negative_empty <- is.null(split_by_corr$Negative) || nrow(split_by_corr$Negative) == 0
+  
+  plot <- ggplot(mapping = aes(x = Type, y = log2(VolMean), col = Correlation)) +
+    labs(x = "Feature Type", 
+         y = expression("Log"[2] * "(" * frac("Mean HPE Embryo Measurement", "Mean Non-HPE Embryo Measurement") * ")"), 
+       color = "Association of Feature")+
+    theme_minimal()+
+    scale_x_discrete(limits = c("firstorder","glcm","gldm","glrlm","glszm","ngtdm", "shape"))+
+    scale_color_manual(values = c("Positive" = "red", "Negative" = "blue"))
+  
+  # Add Negative data if it's not empty
+  if (!is_negative_empty) {plot <- plot +
+      geom_boxplot(data = split_by_corr$Negative, width = 0.5, position = position_dodge(width = 0.75)) + 
+      stat_summary(data = split_by_corr$Negative, fun.data = n_fun_neg, geom = "text", col = "blue", vjust = 2)
+  }
+  # Add Positive data if it's not empty
+  if (!is_positive_empty) {plot <- plot +
+    geom_boxplot(data = split_by_corr$Positive, width = 0.5, position = position_dodge(width = 0.75)) +
+    stat_summary(data = split_by_corr$Positive, fun.data = n_fun_pos, geom = "text", col = "red", vjust = -1)
+  }
+  
+  # panel wrap if needed 
+  if (length(unique(cluster_df$Org))>4){plot <- plot +
+    facet_wrap(~Org, scales = "fixed", nrow = 1, labeller = as_labeller(label_wrap_custom))+
+    scale_y_continuous(limits = c(-3, 3), breaks = seq(-3, 3, by = 1))+
+    theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), 
+          legend.position = c(0.975, 0.075), 
+          legend.justification = c(0.975, 0.075),
+          #legend.position = "right",
+          legend.title = element_text(size = 10),
+          strip.text = element_text(face = "bold", size = 10),
+          legend.background = element_rect(color = alpha("black", 0.5), 
+                                           fill = alpha("white", 0.5)))
+    
+  } else if (length(unique(cluster_df$Org))>1){plot <- plot +
+    facet_wrap(~Org, scales = "fixed", nrow = 1)+
+    scale_y_continuous(limits = c(-3, 3.35), breaks = seq(-3, 3, by = 1))+
+     theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), 
+          legend.position = c(0.975, 0.075), 
+          legend.justification = c(0.975, 0.075),
+          #legend.position = "right",
+          legend.title = element_text(size = 10),
+          strip.text = element_text(face = "bold", size = 10),
+          legend.background = element_rect(color = alpha("black", 0.5), 
+                                           fill = alpha("white", 0.5)))}
+  else{plot <- plot + 
+    scale_y_continuous(limits = c(-2.25, 2.25), breaks = seq(-2, 2, by = 1))+
+     theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), 
+          legend.position = c(0.975, 0.075), 
+          legend.justification = c(0.975, 0.075),
+          #legend.position = "right",
+          legend.title = element_text(size = 10),
+          strip.text = element_text(face = "bold", size = 10),
+          legend.background = element_rect(color = alpha("black", 0.5), 
+                                           fill = alpha("white", 0.5)))}
+  
+    
+  
+  print(plot)
+
+}
+  
+
+quantify_rad_feats(filt_dataset,  HPE_bros, significant_feats)
+
+#philtrum differences in the mild HPE embryos with no brain differences
+quantify_rad_feats(filt_dataset_c3_phil,  HPE_cohort_3_phil, significant_feats_c3_phil)
+
+# get plot of overlaps:
+filt_dataset_over <- filt_dataset[,(intersect(colnames(filt_dataset_c3_ant), colnames(filt_dataset)))]
+
+significant_feats_over <- significant_feats[colnames(significant_feats) %in% colnames(filt_dataset_over)]
+
+#quantify_rad_feats(filt_dataset_over,  HPE_cohort_3_ant, significant_feats_c3_ant)
+quantify_rad_feats(filt_dataset_over, HPE_bros, significant_feats_over)
+```
+
+## Identify and analyse correlated features 
+```{r pressure}
+# Find non-volumetric shape differences
+get_non_vol_diffs <- function(fully_pene_feats, searchstr) {
+  diffs_tab <- create_cluster_df(fully_pene_feats) %>% split(.$Org)
+  all_df_tab <- create_cluster_df(fully_pene_feats) %>% split(.$Org)
+  
+  vol_diffs <- sapply(all_df_tab, function(x) any(str_detect(x$Stat, "VoxelVolume")))
+  groups_to_remove <- sapply(all_df_tab, function(x) any(str_detect(x$Type, "shape")))
+  negative_spaces <- sapply(all_df_tab, function(x) any(str_detect(x$Org, "ventricle|cavity|vesicle")))
+  
+  shape_diffs <- tryCatch({
+  do.call(rbind, diffs_tab[groups_to_remove & !vol_diffs]) %>% filter(Type == "shape")
+}, error = function(e) {
+  message("Error in rbind or filter: Returning an empty tibble.")
+  tibble()
+})
+  
+  print(shape_diffs)
+
+  text_diffs <- do.call(rbind, diffs_tab[!(groups_to_remove | negative_spaces)])
+  
+  all_diffs <- do.call(rbind, all_df_tab) %>% filter(!((Type != "shape") & str_detect(Org, "ventricle|cavity|vesicle")))
+
+  print(all_diffs)
+  
+  list(
+    df = text_diffs, cols = if (length(text_diffs) > 0) combine_rows_to_vector(text_diffs) else character(),
+    shape_df = shape_diffs, shape_cols = if (length(shape_diffs) > 0) combine_rows_to_vector(shape_diffs) else character(),
+    all_df = all_diffs, all_cols = if (length(all_diffs) > 0) combine_rows_to_vector(all_diffs) else character()
+  )
+}
+
+# Performs hierarchairal clustering using increasing k and gets the best silhoutte score
+# clusters the with optimal k. 
+auto_cluster <- function(df, cor_matrix) {
+  
+  # Compute the distance matrix from the correlation matrix, use dissimiliarity instead of similarity
+  dist_matrix <- as.dist(1 - abs(cor_matrix))
+  #dist_matrix <- dist(cor_matrix)
+  
+  # dbscan of corr_matrix for feature outlier removal
+  dbscan_result <- dbscan(dist_matrix, eps = 0.3, minPts = 5)
+  
+  # The features classified as noise (0) are outliers
+  outliers_dbscan <- which(dbscan_result$cluster == 0)
+  
+  # Perform hierarchical clustering
+  hclust_res <- hclust(dist_matrix)
+  
+  k_num <- ifelse(ncol(df) < 40, ncol(df)-1, 40)
+    
+  sil_scores <- numeric(k_num)  # Try k = 2 to 50
+  for (k in 2:k_num) {
+    cluster_labels <- cutree(hclust_res, k_num)
+    sil_scores[k] <- mean(silhouette(cluster_labels, dist_matrix)[, 3])
+    }
+  # Find the best number of clusters
+  print(plot(1:k_num, sil_scores, type = "b", xlab = "Number of clusters", ylab = "Silhouette Score"))
+  
+  optimal_k <- which.max(sil_scores)
+  
+  optimal_clusters <- cutree(hclust_res, k = optimal_k)
+
+  return(list(dbs_clus=dbscan_result$cluster, sil_clus = optimal_clusters))
+    
+  }
+  
+# Plots and summarises differencts
+plot_differences <- function(rad_df, cols){
+  
+  filtered_dataset <- rad_df[colnames(rad_df) %in% c(cols, "Genotype", "Background","HPE", "WEV", "vol")]
+  
+  rad_plots <- lapply(seq_along(filtered_dataset[,2:(length(names(filtered_dataset))-3)]), function(data) {
+  ggplot(filtered_dataset,aes(x=WEV,y=filtered_dataset[,2:(length(names(filtered_dataset))-3)][[data]],colour=interaction(Background, Genotype)))+
+    #geom_boxplot()+
+    geom_point()+
+    geom_smooth(method = "lm", level=0.999)+
+    #facet_grid(Background, scales = "free_x")+
+    facet_grid(~Background, labeller = back_labeller, scales = "free_x")+
+    
+    scale_color_manual(name="", labels=unlist(inter_names_v2), values=c("#F8766D","#FFA500","#00BFC4",'#C77CFF'))+
+                                                                                   #scale_x_discrete(labels=unlist(variable_names))+
+    
+    #scale_color_manual(name="", labels=c("non-HPE", "overt-HPE"), values=c("#F8766D","#00BFC4"))+
+    #                                                                               #scale_x_discrete(labels=unlist(variable_names))+
+    
+    ylab(expression("Radiomics Measurement Normalised to WEV"))+
+    ggtitle(names(filtered_dataset[,2:(length(names(filtered_dataset))-3)][[data]]))+
+    xlab(expression("Whole Embryo Volume (WEV) mm"^3))+
+    ggtitle(gsub("_", " ", names(filtered_dataset[,2:(length(names(filtered_dataset))-3)])[data]))+
+    theme(plot.subtitle=element_text(size=10, hjust=0.5),
+          strip.text.x = element_text(hjust = 0.5, size = 10), legend.position = "none",
+          title = element_text(size=10, hjust=0.5),
+          axis.title.x = element_text(size=12), 
+          axis.title.y = element_text(size=12))
+    #labs(tag = "B")
+})
+  print(rad_plots)
+}
+
+do_PCA <- function(df){
+  df <- df %>% dplyr::select(where(is.numeric))
+  #Does the PCA analysis
+  pca_result <- prcomp(df, center = TRUE, scale. = TRUE)
+  loadings_pc1 <- abs(pca_result$rotation[, 1])  # Take absolute values
+  top_features <- sort(loadings_pc1, decreasing = TRUE)  # Sort by contribution
+print(barplot(sort(abs(pca_result$rotation[,1]), decreasing = TRUE), las = 2, main = "PC1 Loadings"))
+df_rot <-t(df)
+dbscan_result <- dbscan(df_rot,  eps = 0.3, minPts = 5)
+print(dbscan_result)
+p<- fviz_cluster(dbscan_result, df_rot, geom = "point", pointsize = 2)
+print(p)
+}
+
+determine_feat_imp <- function(df, cols, test_effect, corr_removal=F){
+  
+  if (corr_removal){
+    # Corr feature removal
+    df_for_corr <- df %>% dplyr::select(is.numeric) %>% select(-WEV)
+    
+    df_for_corr <- na.omit(df_for_corr)
+    
+    cor_matrix <- cor(df_for_corr, method = "spearman")
+    
+    high_corr <- findCorrelation(cor_matrix, cutoff = 0.9)
+    
+    filtered_df <- df_for_corr[, -high_corr, drop=F]
+    
+    df <- df[colnames(df) %in% c(colnames(filtered_df), "Genotype", "Background", "HPE","WEV", "vol")]
+    
+  }
+  
+  # Fits a catboost model
+  fit_params <- list(iterations = 1000,
+                   loss_function = 'Logloss',
+                   task_type = 'CPU', verbose=100)
+  
+  bin_levels <- levels(df[[test_effect]])
+  
+  df[[test_effect]] <- ifelse(df[[test_effect]] == bin_levels[1], 0, 1)
+  
+  df_train <- df[, sapply(df, is.numeric)] %>% dplyr::select(-all_of(test_effect)) %>% select(-WEV)
+  
+  # Create the test pool using the dynamically selected column
+  test_pool <- catboost::catboost.load_pool(df_train, label = df[[test_effect]])
+    
+  cat_model <- catboost.train(test_pool, params=fit_params)
+  
+  #Does the SHAP calculation and then plots the importance of each feature
+  shp <- shapviz(cat_model, X_pred = test_pool, X = df_train)
+ 
+  p <- sv_importance(shp, kind="beeswarm")+
+    scale_color_gradient(
+    low = "blue", high = "red",
+    guide = guide_colorbar(
+      title.position = "left",  # Move title to the left of the legend
+      title.hjust = 0.5,  # Center the vertical title
+      barwidth = 0.5,  # Adjust width of color bar
+      barheight = 8  # Adjust height of color bar for better visibility
+    ),  # Ensure the color bar has ticks
+    labels = function(x) ifelse(x == 0, "Low", ifelse(x == 1, "High", ""))  # Rename labels
+  ) + theme(legend.title = element_text(angle = 90))
+  print(p)
+  
+  shap_values <- get_shap_values(shp)
+  shap_importance <- colMeans(abs(shap_values))  # Mean absolute SHAP per feature
+  
+  # Rank features by SHAP importance
+  feature_rank <- data.frame(Feature = colnames(df_train), Importance = shap_importance)
+  feature_rank <- feature_rank[order(-feature_rank$Importance), ]  # Sort descending
+  
+  # Define the feature count grid (1 to 29 features)
+  feature_counts <- seq(1, min(25, ncol(df_train)))  # Ensure max is within range
+  results <- data.frame(N_Features = integer(), Mean_Accuracy = numeric())
+  
+  # Train models with increasing numbers of features
+  for (n in feature_counts) {
+    print(paste("doing n: ",n ))
+    selected_features <- head(feature_rank$Feature, n)
+    x_selected <- df_train[, selected_features, drop = FALSE]  # Keep as dataframe
+    
+    # Cross-validation setup
+    fit_control <- trainControl(method = "LOOCV", number = 10, verboseIter = 300, classProbs = TRUE)  # 10-fold CV
+    # Train model using only selected features
+    model_cv <- train(x_selected, as.factor(make.names((df[[test_effect]]))), method = catboost.caret,
+                      tuneGrid = data.frame(depth = 6, learning_rate = 0.1, iterations = 250,
+                                            l2_leaf_reg = 1e-3, rsm = 0.95, border_count = 64),
+                      trControl = fit_control, verbose=300)
+    
+    # Store mean accuracy across CV folds
+    mean_acc <- mean(model_cv$results$Accuracy)
+    results <- rbind(results, data.frame(N_Features = n, Mean_Accuracy = mean_acc))
+    }
+  
+  # Find best feature count
+  best_n <- results$N_Features[which.max(results$Mean_Accuracy)]
+  best_features <- head(feature_rank$Feature, best_n)
+  
+  # Train final model with best N features
+  x_best <- df_train[, best_features, drop = FALSE]
+  
+  final_test_pool <- catboost::catboost.load_pool(x_best, label = df[[test_effect]])
+  
+  final_model <- catboost.train(final_test_pool, params=fit_params)
+  
+  # Print best feature count and selected features
+  print(paste("Optimal number of features:", best_n))
+  
+  # Plot feature count vs mean accuracy
+  p<-ggplot(results, aes(x = N_Features, y = Mean_Accuracy)) +
+    geom_line() + geom_point() +
+    labs(title = "Feature Count vs Mean Accuracy", x = "Number of Features", y = "Mean Accuracy")
+  print(p)
+  shp <- shapviz(final_model, X_pred = final_test_pool, X = df_train)
+ 
+  p <- sv_importance(shp, kind="beeswarm")+
+    scale_color_gradient(
+    low = "blue", high = "red",
+    guide = guide_colorbar(
+      title.position = "left",  # Move title to the left of the legend
+      title.hjust = 0.5,  # Center the vertical title
+      barwidth = 0.5,  # Adjust width of color bar
+      barheight = 8  # Adjust height of color bar for better visibility
+    ),  # Ensure the color bar has ticks
+    labels = function(x) ifelse(x == 0, "Low", ifelse(x == 1, "High", ""))  # Rename labels
+  ) + theme(legend.title = element_text(angle = 90))
+  print(p)
+}
+
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+```{r, fig.height=14, fig.width=14, warning=F, message=FALSE}
+#  fig.height=9, fig.width=11
+#3.5, 5.5
+#fig.height=14, fig.width=14
+#9, fig.width=10
+#fig.height=10, fig.width=9
+
+#Determines correlation to either shape or volume
+determine_cor_to_ex <- function(searchstr, df, drop_searchstr){
+  #stupid default r function stuff
+  if(missing(drop_searchstr)){drop_searchstr=T}
+  
+  cor_matrix <- cor(df, method = "spearman")
+  features <- grep(searchstr, colnames(df), ignore.case = TRUE, value = TRUE)
+  cor_with <- which(colnames(df) %in% features)
+  correlated_with_ind <- which(apply(abs(cor_matrix[, cor_with, drop = FALSE]), 1, max) >= 0.9)
+  correlated_features <- colnames(df)[correlated_with_ind]
+  if (drop_searchstr) {correlated_features <-correlated_features[!grepl(searchstr, correlated_features)]}
+  return(correlated_features)
+    }
+
+#drops features that are corelation to volume and shape
+check_cor <- function(df, cols, shape_plot){
+ 
+  df <- df[colnames(df) %in% c(cols, "Genotype", "Background", "HPE","WEV", "vol")]
+  
+  df_orig <-df
+  
+  df <- df %>% dplyr::select(where(is.numeric)) %>% dplyr::select(-WEV)
+  
+  df <- na.omit(df)
+
+  # Spearman's cor
+  cor_matrix <- cor(df, method = "spearman",use = "complete.obs")
+  
+  correlated_vol_feats <- determine_cor_to_ex("Volume_", df)
+  correlated_shape_feats <- determine_cor_to_ex("shape", df)
+  
+  #Remove volume and shape correlated features, keep the shape/volume measurement in the pair
+  #Don't return anything id there's only a single measurement
+  
+  if (ncol(df) < 3) {
+     df <- df[, !colnames(df) %in% c(correlated_vol_feats, correlated_shape_feats), drop = FALSE]
+    final_df <- df_orig[colnames(df_orig) %in% c(colnames(df))]
+    return(final_df)
+  }
+  
+  optimal_clusters_bef <- auto_cluster(df, cor_matrix)
+  
+  # fix the correlation matrix as well
+  df <- df[, !colnames(df) %in% c(correlated_vol_feats, correlated_shape_feats), drop = F]
+
+  cor_matrix <- cor_matrix[!colnames(cor_matrix) %in% c(correlated_vol_feats, correlated_shape_feats), 
+                         !colnames(cor_matrix) %in% c(correlated_vol_feats, correlated_shape_feats), 
+                         drop = F]
+  
+  cor_matrix <- na.omit(cor_matrix)
+  #Now remove correlated measures
+  optimal_clusters_before <- auto_cluster(df, cor_matrix)
+  
+  # Correlation removal
+  high_corr <- findCorrelation(cor_matrix, cutoff = 0.9)
+  
+  filtered_df <- df[, -high_corr, drop=F]
+  
+  if (ncol(filtered_df) < 3){
+  
+    final_df <- df_orig[colnames(df_orig) %in% c(colnames(filtered_df))]
+    
+    return(final_df)
+  }
+  
+  cor_matrix<-cor(filtered_df, method = "spearman", use = "pairwise.complete.obs")
+
+  optimal_clusters_aft <- auto_cluster(filtered_df, cor_matrix)
+  
+  final_df <- df_orig[colnames(df_orig) %in% c(colnames(filtered_df))]
+  
+  return(final_df)
+  }
+
+plot_cor <- function(df, cor_matrix, clusters, correlated_vol_feats, correlated_shape_feats, shape_plot, cor_checked, corr_networks=F){
+  
+  #dist_matrix <- dist(cor_matrix)
+  dist_matrix <- as.dist(1 - abs(cor_matrix))
+  
+  # Apply agglomerative hierarchical clustering on the new distance matrix
+  hc <- hclust(dist_matrix)
+
+  breaks <- seq(0, 1, length.out = 100)
+  
+  # colour palette
+  colors <- colorRampPalette(brewer.pal(9, "YlOrRd"))(length(breaks))
+  
+  # x-small matrix adds row-names to the plot???
+  small_mat<- ifelse(ncol(cor_matrix)<70, T, F)
+  xsmall_mat <- ifelse(ncol(cor_matrix)<30, T, F)
+  
+  vol_corr_as_anno <- ifelse(rownames(cor_matrix) %in% correlated_vol_feats, "Yes", "No")
+  
+  ann_colors <- list()
+  
+  dbscan_levels <- levels(factor(clusters$dbs_clus))
+  
+  hca_levels <- levels(factor(clusters$sil_clus))
+  
+  # This is annoying code where I'm mixing the colour palette with grey to equal empty colours
+  # This is setting up the row annotation for the differing clustering methods
+  all_required_colors <- length(dbscan_levels) + length(hca_levels)-1
+  
+  extended_palette <- if (all_required_colors > 9) colorRampPalette(brewer.pal(9, "Set1"))(all_required_colors) else brewer.pal(9, "Set1")
+  
+  dbscan_colors <- "grey"
+  
+  dbscan_palette <- c(dbscan_colors, extended_palette[1:(length(dbscan_levels)-1)])
+
+  ann_colors$DBSCAN <- setNames(dbscan_palette, dbscan_levels)
+  
+    
+  # Use RColorBrewer's Set1 palette for DBSCAN
+  ann_colors$DBSCAN <- setNames(brewer.pal(length(dbscan_levels), "Set1"), dbscan_levels)
+  
+  ann_colors$DBSCAN <- ann_colors$DBSCAN[!is.na(names(ann_colors$DBSCAN))]
+  
+  hca_palette <- extended_palette[length(dbscan_levels):all_required_colors]
+  
+  # Use the same palette for HCA Cutree
+  ann_colors$HCA.Cutree <- setNames(hca_palette, hca_levels)
+  ann_colors$HCA.Cutree <- ann_colors$HCA.Cutree[!is.na(names(ann_colors$HCA.Cutree))]
+  
+  # some plots dont need the correlated networks
+  if (corr_networks){
+    
+    if (is.data.frame(clusters$corr_networks)){
+      clusters$corr_networks <-setNames(clusters$corr_networks$Group, clusters$corr_networks$Feature)
+    }
+    
+    corr_network_levels <- levels(factor(clusters$corr_networks))
+    print("this is corr networks")
+    print(str(clusters$corr_networks))
+    
+
+    print(length(clusters$corr_networks))
+    print(factor(clusters$corr_networks))
+    
+    all_required_colors <- all_required_colors + length(corr_network_levels)-1
+    
+    extended_palette <- if (all_required_colors > 9) colorRampPalette(brewer.pal(9, "Set1"))(all_required_colors) else brewer.pal(9, "Set1")
+
+    # reset the palettes
+    dbscan_colors <- "grey"
+    dbscan_palette <- c(dbscan_colors, extended_palette[1:(length(dbscan_levels)-1)])
+    ann_colors$DBSCAN <- setNames(dbscan_palette, dbscan_levels)
+    ann_colors$DBSCAN <- ann_colors$DBSCAN[!is.na(names(ann_colors$DBSCAN))]
+  
+    hca_palette <- extended_palette[(length(dbscan_levels)):(length(dbscan_levels)+length(hca_levels)-1)]
+    
+    # Use the same palette for HCA Cutree
+    
+    ann_colors$HCA.Cutree <- setNames(hca_palette, hca_levels)
+    ann_colors$HCA.Cutree <- ann_colors$HCA.Cutree[!is.na(names(ann_colors$HCA.Cutree))]
+    
+    cor_colors <- "grey"
+    corr_network_palette <- c(cor_colors, extended_palette[(length(dbscan_levels)+length(hca_levels)):all_required_colors])
+    
+    ann_colors$Corr.Network <- setNames(corr_network_palette, corr_network_levels)
+    ann_colors$Corr.Network <- ann_colors$Corr.Network[!is.na(names(ann_colors$Corr.Network))]
+    
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "_", " ")
+    
+    rownames(cor_matrix) <- gsub("([a-z])([A-Z])", "\\1 \\2", rownames(cor_matrix), perl = TRUE)
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "Gray Level Emphasis", "GLE")
+    
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), " brain", "")
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "forebrain anteroventral region", "anteroventral forebrain")
+    
+    colnames(cor_matrix) <- rownames(cor_matrix)
+    
+    row_annotation <- data.frame(
+      DBSCAN = factor(clusters$dbs_clus),
+      HCA.Cutree = factor(clusters$sil_clus),
+      Corr.Network = factor(clusters$corr_networks))
+    
+     annotation_legend_list = list(DBSCAN = list(title = "DBSCAN", at = dbscan_levels, ncol = 1), 
+                                 HCA.Cutree = list(title = "HCA Cutree", at = hca_levels, ncol = 1),
+                                 Corr.Network = list(title = "Correlated Networks", at =corr_network_levels, 
+                                       ncol = round(sqrt(length(corr_network_levels)))))
+    
+  }
+  
+   else if (cor_checked){
+     #fix variable names when no corr network is needed 
+     rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "_", " ")
+     colnames(cor_matrix) <- str_replace_all(colnames(cor_matrix), "_", " ")
+    
+    row_annotation <- data.frame(
+      DBSCAN = factor(clusters$dbs_clus),
+      HCA.Cutree = factor(clusters$sil_clus))
+    
+    annotation_legend_list = list(Legend(title = "DBSCAN", at = dbscan_levels, ncol = 1), 
+                                Legend(title = "HCA Cutree", at = hca_levels, ncol = 1))
+    
+  } else if (!shape_plot){
+    
+    # shape plot is a flag to show measurements correlated with volume and/or shape.
+    shape_corr_as_anno <- ifelse(rownames(cor_matrix) %in% correlated_shape_feats, "Yes", "No")
+    
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "_", " ")
+    rownames(cor_matrix) <- gsub("([a-z])([A-Z])", "\\1 \\2", rownames(cor_matrix), perl = TRUE)
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "Gray Level Emphasis", "GLE")
+    
+    ann_colors$Correlated.With.Volume = c("Yes" = "cyan", "No" = "gray")
+    
+    vol_corr_as_anno <- ifelse(rownames(cor_matrix) %in% correlated_vol_feats, "Yes", "No")
+    
+    row_annotation <- data.frame(
+      Correlated.With.Volume = vol_corr_as_anno,
+      Correlated.With.Shape = shape_corr_as_anno,
+      DBSCAN = factor(clusters$dbs_clus),
+      HCA.Cutree = factor(clusters$sil_clus))
+    
+      annotation_legend_list = list(Legend(title = "Correlated With Volume", at =c("Yes","No"), ncol = 1),
+                                    Legend(title = "Correlated With Shape", at =c("Yes","No"), ncol = 1),
+                                    DBSCAN = list(title = "DBSCAN", at = dbscan_levels, ncol = 1), 
+                                HCA.Cutree = list(title = "HCA Cutree", at = hca_levels, ncol = 1))
+    
+    # Generate consistent colors using palettes for DBSCAN and HCA Cutree
+    ann_colors$Correlated.With.Shape <- c("Yes" = "blue", "No" = "gray")
+    ann_colors$Correlated.With.Volume = c("Yes" = "cyan", "No" = "gray")
+     
+    
+  } else {
+    
+    # simplify names for shape features
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "original", "")
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "shape", "")
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "_", " ")
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "  ", "")
+    rownames(cor_matrix) <- gsub("([a-z])([A-Z])", "\\1 \\2", rownames(cor_matrix), perl = TRUE)
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "Gray Level Emphasis", "GLE")
+    rownames(cor_matrix) <- str_replace_all(rownames(cor_matrix), "ventricle", "ventricles")
+    
+    colnames(cor_matrix) <- rownames(cor_matrix)
+    
+    ann_colors$Correlated.With.Volume = c("Yes" = "cyan", "No" = "gray")
+    
+    vol_corr_as_anno <- ifelse(rownames(cor_matrix) %in% correlated_vol_feats, "Yes", "No")
+    
+    row_annotation <- data.frame(
+    Correlated.With.Volume = vol_corr_as_anno,
+    DBSCAN = factor(clusters$dbs_clus),
+    HCA.Cutree = factor(clusters$sil_clus))
+    
+    annotation_legend_list = list(Legend(title = "Correlated With Volume",ncol = 1),
+                                  Legend(title = "DBSCAN", ncol = 1), 
+                                Legend(title = "HCA Cutree", ncol = 1))
+    
+  }
+  
+  rownames(row_annotation) <- rownames(cor_matrix)
+  
+  col_fun <- colorRamp2(breaks, colors)
+  
+  # Create row annotation object
+  ha <- rowAnnotation(
+    df = row_annotation,
+    col = ann_colors, annotation_legend_param=annotation_legend_list)
+  
+  # adds the dependence value on each grid
+  cell_fun = function(j, i, x, y, width, height, fill) {
+    grid.text(round(1 - abs(cor_matrix[i, j]), 2), x, y, gp = gpar(fontsize = 8, col = "black"))
+  }
+  
+  #cellwidth = 20, cellheight = 20, display_numbers = T, 
+  if (small_mat){
+    # p <- pheatmap(cor_matrix, clustering_distance_rows = "euclidean", clustering_distance_cols = "euclidean",
+    #             legend = T, annotation_colors = ann_colors,
+    #              show_rownames = T, show_colnames = F,
+    #              annotation_row =row_annotation, colors=colors, breaks = breaks)
+    # 
+    p <- Heatmap(
+  (1 - abs(cor_matrix)),
+  name = paste0("Dissimilarity (1 - |", "\u03C1", "|)"),
+  col = col_fun,
+  cell_fun = if (xsmall_mat) {
+    function(j, i, x, y, width, height, fill) {
+      grid.text(round(1 - abs(cor_matrix[i, j]), 2), x, y, gp = gpar(fontsize = 8, col = "black"))
+    }
+  } else {
+    NULL
+  },
+  #clustering_distance_rows = "euclidean",
+  #clustering_distance_columns = "euclidean",
+  cluster_rows = hc,
+  cluster_columns = hc,  # Custom column clusterin
+  show_row_names = TRUE,
+  show_column_names = FALSE,
+  row_names_side = "right",
+  column_names_side = NULL,
+  row_names_gp = gpar(fontsize = 10),
+  left_annotation = ha,
+  heatmap_legend_param = list(direction = "horizontal") # Ensures horizontal legend
+)
+  } else {
+     p <- Heatmap(
+  (1 - abs(cor_matrix)),
+  name = paste0("Dissimilarity (1 - |", "\u03C1", "|)"),
+  col = col_fun,
+  cluster_rows = hc,
+  cluster_columns = hc,
+  show_row_names = FALSE,
+  show_column_names = FALSE,
+  row_names_side = NULL,
+  column_names_side = NULL,
+  left_annotation = ha,
+  heatmap_legend_param = list(direction = "horizontal") # Ensures horizontal legend
+)
+  }
+  draw(p, heatmap_legend_side = "bottom", padding = unit(c(2, 0.25, 0.25, 4.5), "cm"))
+}
+
+
+
+determine_cor_groups <- function(searchstr, df, drop_searchstr = TRUE, cor_threshold = 0.9) {
+  cor_matrix <- cor(df, method = "spearman")
+  
+  # Identify features matching the search string
+  features <- grep(searchstr, colnames(df), ignore.case = TRUE, value = TRUE)
+  cor_with <- which(colnames(df) %in% features)
+  
+  # Identify highly correlated features
+  correlated_with_ind <- which(apply(abs(cor_matrix[, cor_with, drop = FALSE]), 1, max) >= cor_threshold)
+  correlated_features <- colnames(df)[correlated_with_ind]
+  
+  if (drop_searchstr) {
+    correlated_features <- correlated_features[!grepl(searchstr, correlated_features)]
+  }
+  
+  if (length(correlated_features) == 0) {
+    return(data.frame(Feature = character(0), Group = integer(0)))
+  }
+  
+  # Extract relevant part of the correlation matrix
+  #sub_cor_matrix <- cor_matrix[correlated_features, correlated_features]
+  
+  sub_cor_matrix <- cor_matrix
+  
+  # Find feature pairs that meet the threshold
+  cor_pairs <- which(abs(sub_cor_matrix) >= cor_threshold, arr.ind = TRUE)
+  
+  # Create dataframe of feature pairs
+  cor_df <- data.frame(
+    Feature1 = rownames(sub_cor_matrix)[cor_pairs[, 1]],
+    Feature2 = colnames(sub_cor_matrix)[cor_pairs[, 2]]
+  ) |> unique()
+  
+  cor_df$weight <- sub_cor_matrix[cor_pairs]
+  
+  # Remove self-correlations
+  cor_df <- cor_df[cor_df$Feature1 != cor_df$Feature2, ]
+  
+  if (nrow(cor_df) == 0) {
+    return(data.frame(Feature = correlated_features, Group = seq_along(correlated_features))) 
+  }
+  
+  #test corr network from: https://www.tidytextmining.com/nasa.html?q=correlation%20ne#networks-of-keywords
+  cor_long <- as.data.frame(as.table(sub_cor_matrix)) %>%
+  dplyr::rename(Feature1 = Var1, Feature2 = Var2, correlation = Freq) %>%
+  dplyr::filter(Feature1 != Feature2) %>% # Remove self-correlations
+  filter(correlation >= 0.9)
+  
+  print(as.data.frame(as.table(sub_cor_matrix)))
+  
+  g <- graph_from_data_frame(cor_long, directed=F)
+  
+  components <- components(g)
+  
+  group_map <- setNames(components$membership, names(components$membership))
+  
+  # Match the row names of cor_mat with df and assign group values
+  group_assignment <- ifelse(rownames(cor_matrix) %in% names(components$membership), group_map[rownames(cor_matrix)], 0)
+  
+  # Convert to a named vector
+  names(group_assignment) <- rownames(cor_matrix)
+  
+  cor_long$Feature1 <- str_replace_all(cor_long$Feature1, "original", "")
+  cor_long$Feature1 <- str_replace_all(cor_long$Feature1, "shape", "")
+  cor_long$Feature1 <- str_replace_all(cor_long$Feature1, "__", "")
+  
+  cor_long$Feature2 <- str_replace_all(cor_long$Feature2, "original", "")
+  cor_long$Feature2 <- str_replace_all(cor_long$Feature2, "shape", "")
+  cor_long$Feature2 <- str_replace_all(cor_long$Feature2, "__", "")
+  
+  g <- graph_from_data_frame(cor_long, directed=F) 
+  
+  E(g)$correlation <- cor_long$correlation
+  p<-ggraph(g, layout = "fr") +
+   geom_edge_link(aes(
+    edge_alpha = abs(E(g)$correlation),  # Use correlation from edge attributes
+    #edge_width = abs(E(g)$correlation),  # Use correlation from edge attributes
+    edge_colour = E(g)$correlation),  # Use correlation for edge color
+    show.legend = TRUE) +
+  geom_node_point(size = 4, alpha = 0.7) +
+  geom_node_text(aes(label = name), repel = TRUE,
+                 box.padding = unit(3, "lines"))+
+  theme_void()+
+    scale_edge_colour_gradient2(
+    low = "blue",  # Negative correlation (blue)
+    mid = "grey",  # Mid-point (neutral correlation)
+    high = "red",  # Positive correlation (red)
+    midpoint = 0   # Midpoint is 0 for neutral correlations
+  )
+  print(p)
+  return(group_assignment)
+}
+
+# Returns stuff if something is found 
+get_and_plots_differences <- function(rad_df, fully_pene_feats, test_effect, tvals=list()) {
+  
+  colnames(rad_df) <- str_remove(colnames(rad_df), "wavelet_")
+  # Gets the non-volumetric differences
+  diffs <- get_non_vol_diffs(fully_pene_feats, searchstr)
+ 
+  if (length(diffs$all_cols) > 0) {
+    
+    diffs_by_org <- diffs$all_df %>% split(.$Org)
+  
+    cols_by_org <- lapply(diffs_by_org, function(org_diffs) {combine_rows_to_vector(org_diffs)})
+  
+    # correlation is removed per organ
+    corr_rem_by_org <- lapply(cols_by_org, function(org_cols){check_cor(rad_df, org_cols, shape_plot=F)}) 
+    
+    all_reduced_df <- bind_cols(corr_rem_by_org)
+    print(all_reduced_df)
+    
+    if (length(tvals)>0){
+      # fixes names and then plots the t-statistics per organ
+      names(tvals) <- str_remove(names(tvals), "wavelet_")
+      names(non_sign_feats) <-str_remove(names(non_sign_feats), "wavelet_")
+  
+      plot_fully_pene_feats(tvals, all_reduced_df)
+    }  
+    print(intersect(colnames(all_reduced_df), colnames(rad_df)))
+    
+    # For small datasets - don't drop the corelated stuff and just plot the cor matrix
+    if (ncol(all_reduced_df)>5){
+      all_reduced_df <- rad_df[colnames(rad_df) %in% c(colnames(all_reduced_df), "Genotype", "Background", "HPE", "WEV", "vol")]
+      print(all_reduced_df)
+    } else{
+      all_reduced_df <- rad_df[colnames(rad_df) %in% c(diffs$all_cols, "Genotype", "Background", "HPE", "WEV", "vol")]
+      print(all_reduced_df)
+    }
+    
+    df_for_corr <- all_reduced_df%>% dplyr::select(where(is.numeric)) %>% dplyr::select(-WEV)
+    
+    df_for_corr <- na.omit(df_for_corr)
+    
+    cor_matrix <- cor(df_for_corr, method = "spearman")
+    
+    optimal_clusters <- auto_cluster(df_for_corr, cor_matrix)
+    
+    correlated_vol_feats <- determine_cor_groups("Volume_", df_for_corr, drop_searchstr = F)
+    
+    print("correlated vol feats - inter-organ")
+    print(correlated_vol_feats)
+    
+    correlated_shape_feats <- determine_cor_groups("shape", df_for_corr, drop_searchstr = F)
+    
+    optimal_clusters$corr_networks <- correlated_vol_feats
+    
+    print("correlated shape feats - inter-organ")
+    print(correlated_shape_feats)
+    
+    plot_cor(all_reduced_df, cor_matrix, optimal_clusters, correlated_vol_feats, correlated_shape_feats, shape_plot=F, cor_checked=T, corr_networks=T)
+    
+    print(all_reduced_df)
+    
+    
+    if (ncol(all_reduced_df) > 0) {
+      #do_PCA(all_reduced_df)
+      if (ncol(all_reduced_df) < 70) {plot_differences(all_reduced_df, diffs$all_cols)}
+      
+      write.csv(all_reduced_df, paste(test_effect, "_all_output.csv"))
+      #SHAP plotting
+      determine_feat_imp(all_reduced_df, diffs$all_cols, test_effect, corr_removal = (ifelse(ncol(all_reduced_df) > 10, T, F)))
+    }
+  }
+  return(all_reduced_df)
+}
+non_sign_feats <- create_cluster_df(g_by_e_tvals_df[2,])
+
+geno_prim_diffs <- get_and_plots_differences(rad_info, geno_fully_pene_feats, "Genotype",  g_by_e_tvals_df[2,])
+
+```
+
+## secondary dataset
+
+```{r,fig.height=10, fig.width=9}
+
+non_sign_feats <- create_cluster_df(g_by_e_tvals_df_v2[2,])
+
+geno_sec_diffs <- get_and_plots_differences(rad_info_v2, geno_fully_pene_feats_v2, "Genotype", g_by_e_tvals_df_v2[2,])
+
+```
+
+```{r, fig.height=10, fig.width=13}
+
+#Filters for genotype significant features between primary and secondary dataset 
+
+shared_geno <- geno_prim_diffs[intersect(colnames(geno_prim_diffs),colnames(geno_sec_diffs))]
+all_reduced_df <- shared_geno
+
+df_for_corr <- shared_geno %>% dplyr::select(where(is.numeric)) %>% dplyr::select(-WEV)
+    
+    cor_matrix <- cor(df_for_corr, method = "spearman")
+    optimal_clusters <- auto_cluster(df_for_corr, cor_matrix)
+    correlated_vol_feats <- determine_cor_groups("Volume_", df_for_corr, drop_searchstr = F)
+    
+    print("correlated vol feats - inter-organ")
+    print(correlated_vol_feats)
+    
+    correlated_shape_feats <- determine_cor_groups("shape", df_for_corr, drop_searchstr = F)
+    print("correlated shape feats - inter-organ")
+    print(correlated_shape_feats)
+    
+    optimal_clusters$corr_networks <- correlated_vol_feats
+    correlated_vol_feats <- determine_cor_groups("Volume_", df_for_corr, drop_searchstr = F)
+    
+    print("correlated vol feats - inter-organ")
+    
+    print(correlated_vol_feats)
+    correlated_shape_feats <- determine_cor_groups("shape", df_for_corr, drop_searchstr = F)
+    
+    print("correlated shape feats - inter-organ")
+    #print(correlated_shape_feats)
+  
+    optimal_clusters$corr_networks <- correlated_vol_feats
+    
+    
+    print(correlated_vol_feats)
+    
+    plot_cor(all_reduced_df, cor_matrix, optimal_clusters, correlated_vol_feats, correlated_shape_feats, shape_plot=F, cor_checked=T, corr_networks=T)
+    
+    print(all_reduced_df)
+    
+
+```
+
+##Genetic Background
+
+```{r, fig.height=8, fig.width=12}
+
+non_sign_feats <- create_cluster_df(g_by_e_tvals_df[3,])
+
+# This function needed adjustment for some reason
+plot_fully_pene_feats <- function(tvals, signif_feats){
+  #print(intersect(names(tvals), names(signif_feats)))
+  signif_tvals <-tvals[names(tvals) %in% names(signif_feats)]
+
+  cluster_df <- create_cluster_df(signif_tvals)
+  non_sign_feats$Tvals <- tvals
+  cluster_df$Tvals <- signif_tvals
+
+  pos_or_neg <- ifelse(signif_tvals < 0, "Negative", "Positive")
+  
+  cluster_df$Correlation <- pos_or_neg
+  
+  split_by_corr <- split(cluster_df, cluster_df$Correlation)
+  
+   # Check if split_by_corr$Positive is empty
+  is_positive_empty <- is.null(split_by_corr$Positive) || nrow(split_by_corr$Positive) == 0
+  
+  # Check if split_by_corr$Negative is NULL or empty
+  is_negative_empty <- is.null(split_by_corr$Negative) || nrow(split_by_corr$Negative) == 0
+  
+  
+  if (nrow(cluster_df)>0){
+    black_dots <- anti_join(non_sign_feats, cluster_df)
+    plot <- ggplot(mapping=aes(x = Type, y = Tvals, col=Correlation)) +
+      #geom_point(data=all_df, width = 0.5, position = position_dodge(width = 0.75), alpha=0.5)+
+      #geom_point(data = split_by_corr$Positive, width = 0.5, position = position_dodge(width = 0.75)) +
+      labs(x = "Feature Type", 
+           y = expression("t-statistic"), color = "Association of Feature") +
+      theme_minimal()+
+      #geom_point(data = black_dots, width = 0.5, position = position_dodge(width = 0.75), col="black")+
+      theme(axis.text.x = element_text(size=10, angle = 90, vjust = 0.5, hjust = 1), strip.text=element_text(size=12), legend.position = "none")
+     if (!is_negative_empty){
+      plot <- plot + 
+      geom_point(data = split_by_corr$Negative, width = 0.5, position = position_dodge(width = 0.75))+ 
+      stat_summary(data = split_by_corr$Negative, fun.data = n_fun_neg, geom = "text", col="blue", vjust = 2)
+    }
+    if (!is_positive_empty){ 
+      plot <- plot+
+      geom_point(data = split_by_corr$Positive, width = 0.5, position = position_dodge(width = 0.75))+
+      stat_summary(data = split_by_corr$Positive, fun.data = n_fun_pos, geom = "text", col="red", vjust = -1)
+    }
+    
+    
+    plot <- plot +
+      facet_wrap(~Org, scales = "fixed", ncol = 5)+
+      theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "bottom") +
+      #scale_y_continuous(breaks = c(0, 1, 2, 3, 4, 5, 6, 7, 8)) +
+      #facet_zoom(ylim = c(0, 2), zoom.data = ifelse((VolMean <= 2), NA, FALSE)) +
+      #scale_color_manual(values = c("blue", "red"))+
+      scale_color_manual(values = c("Negative"="blue", "Positive"="red"))
+    
+    if (!is_positive_empty & !is_negative_empty){
+      plot <- plot + scale_y_continuous(limits=c(min(split_by_corr$Negative$Tvals)-3,max(split_by_corr$Positive$Tvals)+3))+
+        theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "none")
+    } else if (!is_negative_empty){ 
+      plot <- plot + scale_y_continuous(limits=c(-8,8))+
+        theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "none")
+      }
+    
+  } else {
+      print("wrong IF")
+      n_fun_zero_pos <- function(x){return(data.frame(y = max(x), label = 0))}
+      n_fun_zero_neg <- function(x){return(data.frame(y = min(x), label = 0))}
+      plot <- ggplot(data=non_sign_feats, mapping=aes(x = Type, y = Tvals)) +
+      #geom_point(data=all_df, width = 0.5, position = position_dodge(width = 0.75), alpha=0.5)+
+      #geom_point(data = split_by_corr$Positive, width = 0.5, position = position_dodge(width = 0.75)) +
+      labs(x = "Feature Type", 
+           y = expression("t-statistic")) +
+      theme_minimal()+
+      geom_point(data = non_sign_feats, width = 0.5, position = position_dodge(width = 0.75), col="black") +
+      #stat_summary(data = non_sign_feats, fun.data = n_fun_zero_pos, geom = "text", col="black", vjust = 2)+
+      #stat_summary(data = split_by_corr$Positive, fun.data = n_fun_zero_neg, geom = "text", col="black", vjust = -1)+
+      facet_wrap(~Org, scales = "fixed", ncol = 5)+
+      theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1), legend.position = "none") +
+      scale_y_continuous(limits=c(min(non_sign_feats$Tvals)-3,max(non_sign_feats$Tvals)+3))
+      }
+  
+  #geom_segment(aes(x = "Org1_TypeB", xend = "Org2_TypeA", y = -Inf, yend = Inf), linetype = "dashed") 
+  #scale_color_manual(values = type_colors)
+  #facet_zoom(ylim = c(0, 2), zoom.data = ifelse((VolMean <= 2)&(Org == 'forebrain anteroventral region'), NA, FALSE))+
+  
+   
+  #geom_point(data = split_by_corr$Negative, width = 0.5, position = position_dodge(width = 0.75))+
+   
+  
+  print(plot)
+}
+
+get_and_plots_differences(rad_info, back_fully_pene_feats, "Background", g_by_e_tvals_df[3,])
+
+get_and_plots_differences(rad_info_v2, back_fully_pene_feats_v2, "Background", g_by_e_tvals_df_v2[3,])
+
+```
+
+#HPE signature stuff
+
+```{r, fig.height=7, fig.width=8}
+
+HPE_sign <- rad_info[colnames(rad_info) %in% c(colnames(significant_feats), "Genotype", "Background", "WEV", "vol")]
+
+HPE_sign$HPE <- factor(ifelse(HPE_sign$vol %in% HPE_bros, 1, 0))
+
+HPE_significant_feats <- significant_feats %>% select(-vol)
+
+HPE_reduced_df <- get_and_plots_differences(HPE_sign, HPE_significant_feats, "HPE")
+
+HPE_sign_feats_for_plot <- significant_feats
+
+colnames(HPE_sign_feats_for_plot) <- str_remove(colnames(HPE_sign_feats_for_plot), "wavelet_")
+
+HPE_sign_feats_for_plot <- HPE_sign_feats_for_plot[colnames(HPE_sign_feats_for_plot) %in% c(colnames(HPE_reduced_df), "Genotype", "Background", "WEV", "vol")]
+
+quantify_rad_feats(HPE_reduced_df,  HPE_bros, HPE_sign_feats_for_plot)
+```
